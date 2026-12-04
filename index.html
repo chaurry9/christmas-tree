@@ -1133,14 +1133,134 @@
       });
     }
 
-    // 计算某张拍立得在“圣诞树”与“星河”两种形态下的三维位置与姿态
-    function computePolaroidPose(index, total) {
-      // 圣诞树螺旋分布（从下往上绕树身分布，避开树顶星）
+    // 挂饰与盲盒礼物盒数据结构管理
+    let ornamentGroup;
+    let ornamentMeshes = [];
+    let giftBoxEntries = []; // 每个盲盒：{ boxGroup, lidGroup, photoMesh, pose, currentPos, currentQuat, currentScale, openProgress, caption }
+    let photoItemsPool = []; // 存储所有照片纹理数据 { textureData, caption }
+
+    // 生成精致 3D 礼物盒盲盒对象（盒身 + 可掀开盒盖 + 丝带 + 内部拍立得照片）
+    function createGiftBoxBlindBox(textureData, caption = '') {
+      const boxGroup = new THREE.Group();
+
+      const boxW = 0.92;
+      const boxH = 0.78;
+      const boxD = 0.92;
+
+      const palette = [
+        { body: 0xb91c1c, ribbon: 0xfacc15 },
+        { body: 0x15803d, ribbon: 0xfde68a },
+        { body: 0x1d4ed8, ribbon: 0xfef08a },
+        { body: 0x9d174d, ribbon: 0xfcd34d }
+      ];
+      const theme = palette[giftBoxEntries.length % palette.length];
+
+      const bodyMat = new THREE.MeshStandardMaterial({
+        color: theme.body,
+        roughness: 0.35,
+        metalness: 0.15
+      });
+      const ribbonMat = new THREE.MeshStandardMaterial({
+        color: theme.ribbon,
+        roughness: 0.25,
+        metalness: 0.65
+      });
+
+      // 盒身
+      const bodyGeo = new THREE.BoxGeometry(boxW, boxH, boxD);
+      const bodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
+      bodyMesh.position.y = -0.06;
+      boxGroup.add(bodyMesh);
+
+      // 盒身十字丝带
+      const r1 = new THREE.Mesh(new THREE.BoxGeometry(boxW + 0.03, boxH + 0.01, 0.14), ribbonMat);
+      r1.position.y = -0.06;
+      const r2 = new THREE.Mesh(new THREE.BoxGeometry(0.14, boxH + 0.01, boxD + 0.03), ribbonMat);
+      r2.position.y = -0.06;
+      boxGroup.add(r1, r2);
+
+      // 可掀开的盒盖组（以盒盖后缘为铰链旋转轴）
+      const lidGroup = new THREE.Group();
+      lidGroup.position.set(0, 0.36, -boxD * 0.5);
+
+      const lidMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(boxW + 0.08, 0.18, boxD + 0.08),
+        bodyMat
+      );
+      lidMesh.position.set(0, 0.04, boxD * 0.5);
+      lidGroup.add(lidMesh);
+
+      const lidR1 = new THREE.Mesh(
+        new THREE.BoxGeometry(boxW + 0.1, 0.19, 0.15),
+        ribbonMat
+      );
+      lidR1.position.set(0, 0.04, boxD * 0.5);
+
+      const lidR2 = new THREE.Mesh(
+        new THREE.BoxGeometry(0.15, 0.19, boxD + 0.1),
+        ribbonMat
+      );
+      lidR2.position.set(0, 0.04, boxD * 0.5);
+
+      // 顶部小蝴蝶结装饰
+      const bowLeft = new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.035, 8, 16), ribbonMat);
+      bowLeft.position.set(-0.1, 0.18, boxD * 0.5);
+      bowLeft.rotation.y = Math.PI / 4;
+
+      const bowRight = new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.035, 8, 16), ribbonMat);
+      bowRight.position.set(0.1, 0.18, boxD * 0.5);
+      bowRight.rotation.y = -Math.PI / 4;
+
+      lidGroup.add(lidR1, lidR2, bowLeft, bowRight);
+      boxGroup.add(lidGroup);
+
+      // 盒内装载的拍立得照片（平时藏在盒内，开盲盒时升起放大）
+      const cardH = 1.65;
+      const cardW = cardH * (textureData.aspect || 0.9);
+      const photoGeo = new THREE.PlaneGeometry(cardW, cardH);
+      const photoMat = new THREE.MeshBasicMaterial({
+        map: textureData.texture,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 1
+      });
+      const photoMesh = new THREE.Mesh(photoGeo, photoMat);
+      photoMesh.position.set(0, 0.05, 0.05);
+      photoMesh.scale.setScalar(0.18);
+      photoMesh.visible = false;
+      boxGroup.add(photoMesh);
+
+      // 绑定点击射线检测引用
+      bodyMesh.userData.giftBoxIndex = giftBoxEntries.length;
+      r1.userData.giftBoxIndex = giftBoxEntries.length;
+      r2.userData.giftBoxIndex = giftBoxEntries.length;
+      lidMesh.userData.giftBoxIndex = giftBoxEntries.length;
+      photoMesh.userData.giftBoxIndex = giftBoxEntries.length;
+
+      treeGroup.add(boxGroup);
+
+      const entry = {
+        boxGroup,
+        lidGroup,
+        photoMesh,
+        caption,
+        pose: null,
+        currentPos: new THREE.Vector3(),
+        currentQuat: new THREE.Quaternion(),
+        currentScale: 1,
+        openProgress: 0
+      };
+      giftBoxEntries.push(entry);
+      return entry;
+    }
+
+    // 计算每个礼物盒盲盒在圣诞树与星河中的位置（克制尺寸，不遮挡树形）
+    function computeGiftBoxPose(index, total) {
       const t = total <= 1 ? 0.5 : index / Math.max(1, total - 1);
-      const treeY = -7.2 + t * 13.8;
-      const maxRadiusAtY = Math.max(1.8, (1 - (treeY + 9.5) / 21.5) * 8.6 + 1.2);
-      const treeRadius = maxRadiusAtY * 0.86;
-      const treeAngle = index * 2.39996 + 0.4; // 黄金角螺旋分布
+      const treeY = -7.4 + t * 14.2;
+      const coneMaxR = Math.max(1.4, (1 - (treeY + 9.6) / 19.6) * 8.4);
+      const treeRadius = coneMaxR * 0.92;
+      const treeAngle = index * 2.39996 + 0.5;
 
       const treePos = new THREE.Vector3(
         Math.cos(treeAngle) * treeRadius,
@@ -1148,22 +1268,19 @@
         Math.sin(treeAngle) * treeRadius
       );
 
-      // 朝向树外侧并略微上仰
-      const treeLookTarget = new THREE.Vector3(
-        Math.cos(treeAngle) * (treeRadius + 10),
-        treeY + 1.2,
-        Math.sin(treeAngle) * (treeRadius + 10)
-      );
       const dummy = new THREE.Object3D();
       dummy.position.copy(treePos);
-      dummy.lookAt(treeLookTarget);
-      dummy.rotateZ(((index % 5) - 2) * 0.08);
+      dummy.lookAt(
+        Math.cos(treeAngle) * (treeRadius + 10),
+        treeY + 0.4,
+        Math.sin(treeAngle) * (treeRadius + 10)
+      );
+      dummy.rotateZ(((index % 5) - 2) * 0.07);
       const treeQuat = dummy.quaternion.clone();
 
-      // 星河展开分布（悬浮环绕在三维空间中）
-      const nebAngle = index * 1.95 + 0.6;
-      const nebRadius = 6.5 + (index % 4) * 3.4;
-      const nebY = ((index % 7) - 3) * 2.3 + Math.sin(index * 1.7) * 1.5;
+      const nebAngle = index * 1.85 + 0.4;
+      const nebRadius = 6.5 + (index % 4) * 3.2;
+      const nebY = ((index % 7) - 3) * 2.2 + Math.sin(index * 1.5) * 1.4;
       const nebulaPos = new THREE.Vector3(
         Math.cos(nebAngle) * nebRadius,
         nebY,
@@ -1171,8 +1288,7 @@
       );
 
       dummy.position.copy(nebulaPos);
-      dummy.lookAt(0, nebY * 0.4, 18);
-      dummy.rotateZ(((index % 3) - 1) * 0.12);
+      dummy.lookAt(0, nebY * 0.3, 18);
       const nebulaQuat = dummy.quaternion.clone();
 
       return {
@@ -1180,71 +1296,163 @@
         treeQuat,
         nebulaPos,
         nebulaQuat,
-        baseScale: 2.35,
-        phase: index * 0.85
+        baseScale: 0.88,
+        phase: index * 0.78
       };
     }
 
-    function addPolaroidCard(textureData, caption = '') {
-      const baseHeight = 2.55;
-      const baseWidth = baseHeight * (textureData.aspect || 0.9);
+    // 在圣诞树和星河空间铺满灯球、松果、红白拐杖糖装饰
+    function buildFestiveOrnaments() {
+      if (ornamentGroup) {
+        treeGroup.remove(ornamentGroup);
+      }
+      ornamentGroup = new THREE.Group();
+      ornamentMeshes = [];
 
-      const geometry = new THREE.PlaneGeometry(baseWidth, baseHeight);
-      const material = new THREE.MeshBasicMaterial({
-        map: textureData.texture,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.98
-      });
+      // 拐杖糖贴图（红白斜条纹）
+      const caneCanvas = document.createElement('canvas');
+      caneCanvas.width = 64;
+      caneCanvas.height = 64;
+      const cCtx = caneCanvas.getContext('2d');
+      cCtx.fillStyle = '#ffffff';
+      cCtx.fillRect(0, 0, 64, 64);
+      cCtx.fillStyle = '#dc2626';
+      for (let s = -64; s < 128; s += 16) {
+        cCtx.beginPath();
+        cCtx.moveTo(s, 0);
+        cCtx.lineTo(s + 8, 0);
+        cCtx.lineTo(s - 24, 64);
+        cCtx.lineTo(s - 32, 64);
+        cCtx.closePath();
+        cCtx.fill();
+      }
+      const caneTex = new THREE.CanvasTexture(caneCanvas);
+      caneTex.wrapS = THREE.RepeatWrapping;
+      caneTex.wrapT = THREE.RepeatWrapping;
 
-      const mesh = new THREE.Mesh(geometry, material);
-      mesh.userData = {
-        caption,
-        pose: null,
-        currentPos: new THREE.Vector3(),
-        currentQuat: new THREE.Quaternion(),
-        currentScale: 1
-      };
+      // 拐杖糖弯钩几何体
+      const caneCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, -0.45, 0),
+        new THREE.Vector3(0, 0.15, 0),
+        new THREE.Vector3(0.03, 0.42, 0),
+        new THREE.Vector3(0.22, 0.48, 0),
+        new THREE.Vector3(0.34, 0.34, 0)
+      ]);
+      const caneGeo = new THREE.TubeGeometry(caneCurve, 18, 0.068, 10, false);
+      const caneMat = new THREE.MeshStandardMaterial({ map: caneTex, roughness: 0.35 });
 
-      treeGroup.add(mesh);
-      polaroidMeshes.push(mesh);
-      refreshAllPolaroidPoses(true);
-      updatePhotoCountUI();
+      // 灯球几何体与材质
+      const baubleGeo = new THREE.SphereGeometry(0.24, 16, 16);
+      const baubleMats = [
+        new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.75, roughness: 0.2 }),
+        new THREE.MeshStandardMaterial({ color: 0xef4444, metalness: 0.55, roughness: 0.25 }),
+        new THREE.MeshStandardMaterial({ color: 0x34d399, metalness: 0.6, roughness: 0.25 }),
+        new THREE.MeshStandardMaterial({ color: 0x60a5fa, metalness: 0.65, roughness: 0.22 })
+      ];
+
+      // 松果几何体与材质
+      const pineGeo = new THREE.ConeGeometry(0.18, 0.46, 8);
+      const pineMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.85, metalness: 0.05 });
+
+      const totalOrnaments = 140;
+      const dummy = new THREE.Object3D();
+
+      for (let i = 0; i < totalOrnaments; i++) {
+        const kind = i % 3; // 0: 灯球, 1: 松果, 2: 拐杖糖
+        let mesh;
+        if (kind === 0) {
+          mesh = new THREE.Mesh(baubleGeo, baubleMats[i % baubleMats.length]);
+        } else if (kind === 1) {
+          mesh = new THREE.Mesh(pineGeo, pineMat);
+        } else {
+          mesh = new THREE.Mesh(caneGeo, caneMat);
+        }
+
+        const hRatio = (i + 0.5) / totalOrnaments;
+        const treeY = -8.6 + hRatio * 17.6;
+        const maxR = Math.max(0.9, (1 - (treeY + 9.6) / 19.6) * 8.4) * 0.96;
+        const angle = i * 2.39996;
+
+        const treePos = new THREE.Vector3(
+          Math.cos(angle) * maxR,
+          treeY,
+          Math.sin(angle) * maxR
+        );
+
+        dummy.position.copy(treePos);
+        dummy.lookAt(Math.cos(angle) * (maxR + 8), treeY, Math.sin(angle) * (maxR + 8));
+        if (kind === 1) dummy.rotateX(Math.PI);
+        dummy.rotateZ(((i % 7) - 3) * 0.14);
+        const treeQuat = dummy.quaternion.clone();
+
+        const nebR = 5.5 + (i % 6) * 3.6;
+        const nebAngle = i * 1.42;
+        const nebY = ((i % 9) - 4) * 2.4;
+        const nebulaPos = new THREE.Vector3(
+          Math.cos(nebAngle) * nebR,
+          nebY,
+          Math.sin(nebAngle) * nebR
+        );
+
+        dummy.position.copy(nebulaPos);
+        dummy.lookAt(0, 0, 16);
+        const nebulaQuat = dummy.quaternion.clone();
+
+        mesh.position.copy(treePos);
+        mesh.quaternion.copy(treeQuat);
+
+        ornamentGroup.add(mesh);
+        ornamentMeshes.push({
+          mesh,
+          treePos,
+          treeQuat,
+          nebulaPos,
+          nebulaQuat,
+          phase: i * 0.53
+        });
+      }
+
+      treeGroup.add(ornamentGroup);
     }
 
-    function refreshAllPolaroidPoses(snapImmediately = false) {
-      const total = polaroidMeshes.length;
-      polaroidMeshes.forEach((mesh, idx) => {
-        const pose = computePolaroidPose(idx, total);
-        mesh.userData.pose = pose;
-        if (snapImmediately) {
-          mesh.position.copy(pose.treePos);
-          mesh.quaternion.copy(pose.treeQuat);
-          mesh.scale.setScalar(pose.baseScale);
-          mesh.userData.currentPos.copy(pose.treePos);
-          mesh.userData.currentQuat.copy(pose.treeQuat);
-          mesh.userData.currentScale = pose.baseScale;
-        }
+    // 根据当前照片池重建盲盒列表（保证最少 14 个盲盒挂满树身，照片循环装入盲盒）
+    function rebuildGiftBoxesFromPhotos() {
+      giftBoxEntries.forEach((entry) => {
+        treeGroup.remove(entry.boxGroup);
+        entry.photoMesh.geometry.dispose();
+        entry.photoMesh.material.dispose();
       });
-    }
-
-    function clearAllPolaroidCards() {
-      polaroidMeshes.forEach((mesh) => {
-        treeGroup.remove(mesh);
-        if (mesh.geometry) mesh.geometry.dispose();
-        if (mesh.material) {
-          if (mesh.material.map) mesh.material.map.dispose();
-          mesh.material.dispose();
-        }
-      });
+      giftBoxEntries = [];
       polaroidMeshes = [];
       AppState.focusedCardIndex = -1;
+
+      if (photoItemsPool.length === 0) {
+        updatePhotoCountUI();
+        return;
+      }
+
+      const targetBoxCount = Math.max(14, photoItemsPool.length);
+      for (let i = 0; i < targetBoxCount; i++) {
+        const item = photoItemsPool[i % photoItemsPool.length];
+        const entry = createGiftBoxBlindBox(item.textureData, item.caption);
+        const pose = computeGiftBoxPose(i, targetBoxCount);
+        entry.pose = pose;
+        entry.boxGroup.position.copy(pose.treePos);
+        entry.boxGroup.quaternion.copy(pose.treeQuat);
+        entry.boxGroup.scale.setScalar(pose.baseScale);
+        entry.currentPos.copy(pose.treePos);
+        entry.currentQuat.copy(pose.treeQuat);
+        entry.currentScale = pose.baseScale;
+        polaroidMeshes.push(entry.photoMesh);
+      }
+
+      updatePhotoCountUI();
     }
 
     function updatePhotoCountUI() {
       const el = document.getElementById('photo-count-label');
       if (el) {
-        el.textContent = `已加载 ${polaroidMeshes.length} 张`;
+        el.textContent = `已加载 ${photoItemsPool.length} 张（${giftBoxEntries.length} 个盲盒）`;
       }
     }
 
@@ -1253,7 +1461,7 @@
       if (imageFiles.length === 0) return;
 
       if (!AppState.hasCustomUploads) {
-        clearAllPolaroidCards();
+        photoItemsPool = [];
         AppState.hasCustomUploads = true;
       }
 
@@ -1265,10 +1473,11 @@
           img.onload = () => {
             const cleanName = file.name.replace(/\.[^/.]+$/, '').slice(0, 22);
             const texData = createPolaroidTextureFromImage(img, cleanName || 'My Memory');
-            addPolaroidCard(texData, cleanName);
+            photoItemsPool.push({ textureData: texData, caption: cleanName });
             loadedCount++;
             if (loadedCount === imageFiles.length) {
-              showToast(`已成功加载 ${loadedCount} 张回忆照片（保留原比例）`);
+              rebuildGiftBoxesFromPhotos();
+              showToast(`已装入 ${loadedCount} 张照片进圣诞礼物盒盲盒！`);
             }
           };
           img.src = e.target.result;
@@ -1277,7 +1486,6 @@
       });
     }
 
-    // 统一处理照片 + 音乐文件（支持点击选择或拖拽进入）
     function handleUnifiedFiles(fileList) {
       const files = Array.from(fileList || []);
       if (files.length === 0) return;
@@ -1327,15 +1535,17 @@
       renderer.setSize(container.clientWidth, container.clientHeight);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 
-      // 灯光
-      const ambientLight = new THREE.AmbientLight(0xfff4d6, 1.15);
+      const ambientLight = new THREE.AmbientLight(0xfff4d6, 1.35);
       scene.add(ambientLight);
 
-      const warmPoint = new THREE.PointLight(0xffcf66, 2.2, 55);
-      warmPoint.position.set(0, 6, 12);
+      const warmPoint = new THREE.PointLight(0xffcf66, 2.6, 60);
+      warmPoint.position.set(0, 6, 14);
       scene.add(warmPoint);
 
-      // 主树/星河容器
+      const rimLight = new THREE.DirectionalLight(0xfff0c2, 1.1);
+      rimLight.position.set(-10, 12, 10);
+      scene.add(rimLight);
+
       treeGroup = new THREE.Group();
       scene.add(treeGroup);
 
@@ -1356,12 +1566,10 @@
       for (let i = 0; i < TREE_PARTICLE_COUNT; i++) {
         const i3 = i * 3;
 
-        // 圣诞树圆锥螺旋形态
-        const hRatio = Math.pow(Math.random(), 0.82); // 0(底部) -> 1(树尖)
+        const hRatio = Math.pow(Math.random(), 0.82);
         const treeY = -9.6 + hRatio * 19.6;
         const coneRadius = (1 - hRatio) * 8.4 + 0.18;
 
-        // 部分粒子分布在树表层装饰灯带，部分填充树体内部
         const isOrnament = i % 11 === 0;
         const isSpiralRibbon = i % 7 === 0;
         let r, angle;
@@ -1386,7 +1594,6 @@
         currentPositions[i3 + 1] = treeY;
         currentPositions[i3 + 2] = tz;
 
-        // 星河扩散形态（三维旋涡星云 + 球壳分布）
         const nebRadius = 4.5 + Math.pow(Math.random(), 0.65) * 24;
         const nebTheta = Math.random() * Math.PI * 2;
         const nebPhi = Math.acos(2 * Math.random() - 1);
@@ -1396,7 +1603,6 @@
         nebulaPositions[i3 + 1] = nebRadius * Math.cos(nebPhi) * 0.62;
         nebulaPositions[i3 + 2] = nebRadius * Math.sin(nebPhi) * Math.sin(nebTheta + swirl);
 
-        // 粒子颜色搭配
         let col;
         if (isOrnament && i % 22 === 0) {
           col = cRuby;
@@ -1465,7 +1671,6 @@
       const starMesh = new THREE.Mesh(starGeo, starMat);
       starGroup.add(starMesh);
 
-      // 树顶星外围光晕精灵
       const haloMat = new THREE.SpriteMaterial({
         map: createGlowTexture('#fff7cc', 'rgba(250, 204, 21, 0.45)'),
         color: 0xfde047,
@@ -1504,11 +1709,16 @@
       snowPoints = new THREE.Points(snowGeo, snowMat);
       scene.add(snowPoints);
 
-      // 4. 加载 8 张默认拍立得回忆卡片
+      // 4. 铺满灯球、松果、拐杖糖挂饰
+      buildFestiveOrnaments();
+
+      // 5. 加载默认盲盒礼物盒与拍立得照片
       const builtInCards = createBuiltInHolidayCards();
-      builtInCards.forEach((cardData, idx) => {
-        addPolaroidCard(cardData, `Holiday #${idx + 1}`);
-      });
+      photoItemsPool = builtInCards.map((texData, idx) => ({
+        textureData: texData,
+        caption: `盲盒惊喜 #${idx + 1}`
+      }));
+      rebuildGiftBoxesFromPhotos();
 
       window.addEventListener('resize', onWindowResize);
     }
@@ -1538,24 +1748,33 @@
       }
     }
 
-    function pickRandomMemory() {
-      if (polaroidMeshes.length === 0) {
-        showToast('当前没有可抽取的照片');
+    function openBlindBoxAtIndex(targetIdx) {
+      if (giftBoxEntries.length === 0) {
+        showToast('当前没有可打开的礼物盒');
         return;
       }
-      let nextIdx = Math.floor(Math.random() * polaroidMeshes.length);
-      if (polaroidMeshes.length > 1 && nextIdx === AppState.focusedCardIndex) {
-        nextIdx = (nextIdx + 1) % polaroidMeshes.length;
+      const safeIdx = ((targetIdx % giftBoxEntries.length) + giftBoxEntries.length) % giftBoxEntries.length;
+      AppState.focusedCardIndex = safeIdx;
+      const cap = giftBoxEntries[safeIdx].caption || `礼物盒 #${safeIdx + 1}`;
+      showToast(`🎁 礼物盒飞到中央打开了：${cap}`);
+    }
+
+    function pickRandomMemory() {
+      if (giftBoxEntries.length === 0) {
+        showToast('当前没有可抽取的礼物盒');
+        return;
       }
-      AppState.focusedCardIndex = nextIdx;
-      const cap = polaroidMeshes[nextIdx].userData.caption || `照片 #${nextIdx + 1}`;
-      showToast(`正在放大查看回忆：${cap}`);
+      let nextIdx = Math.floor(Math.random() * giftBoxEntries.length);
+      if (giftBoxEntries.length > 1 && nextIdx === AppState.focusedCardIndex) {
+        nextIdx = (nextIdx + 1) % giftBoxEntries.length;
+      }
+      openBlindBoxAtIndex(nextIdx);
     }
 
     function returnFocusedMemory() {
       if (AppState.focusedCardIndex !== -1) {
         AppState.focusedCardIndex = -1;
-        showToast('已将照片放回星河/圣诞树');
+        showToast('礼物盒已合上并归位');
       }
     }
 
