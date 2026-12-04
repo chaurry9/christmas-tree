@@ -10,6 +10,13 @@
     if (typeof THREE === 'undefined') {
       document.write('<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"><\/script>');
     }
+    <!-- MediaPipe Hands 21关键点双手识别（jsDelivr + unpkg 双源兜底） -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+  <script>
+    if (typeof Hands === 'undefined') {
+      document.write('<script src="https://unpkg.com/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"><\/script>');
+    }
+  </script>
   </script>
   <style>
     :root {
@@ -1757,16 +1764,36 @@
 - 5. 本地轻量双手手势识别（无需外网 CDN 模型，纯本地肤色/运动重心启发式识别）
 - ============================================================================
      */
-    class LocalHandGestureController {
+   class LocalHandGestureController {
       constructor() {
         this.stream = null;
         this.animId = null;
-        this.processCanvas = document.createElement('canvas');
-        this.processCanvas.width = 96;
-        this.processCanvas.height = 72;
-        this.pCtx = this.processCanvas.getContext('2d', { willReadFrequently: true });
-        this.prevCenter = null;
-        this.lastActionTime = 0;
+        this.hands = null;
+        this.isProcessing = false;
+        this.prevRightPalm = null;
+        this.lastTreeModeSwitch = 0;
+        this.leftPinchActive = false;
+      }
+
+      initMediaPipeHands() {
+        if (this.hands) return;
+        if (typeof Hands === 'undefined') {
+          throw new Error('双手识别模型脚本未加载完成，请刷新页面或检查网络');
+        }
+
+        this.hands = new Hands({
+          locateFile: (file) =>
+            `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
+        });
+
+        this.hands.setOptions({
+          maxNumHands: 2,
+          modelComplexity: 1,
+          minDetectionConfidence: 0.65,
+          minTrackingConfidence: 0.6
+        });
+
+        this.hands.onResults((results) => this.onHandResults(results));
       }
 
       async start() {
@@ -1777,13 +1804,17 @@
         const dot = document.getElementById('status-dot');
         const mainStatus = document.getElementById('status-main-text');
         const subStatus = document.getElementById('status-sub-text');
+        const tag = document.getElementById('gesture-live-tag');
 
         try {
+          this.initMediaPipeHands();
           if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-            throw new Error('当前浏览器不支持摄像头 API');
+            throw new Error('当前浏览器不支持摄像头访问');
           }
+
+          btnText.textContent = '正在启动双手识别...';
           this.stream = await navigator.mediaDevices.getUserMedia({
-            video: { width: 320, height: 240, facingMode: 'user' },
+            video: { width: 640, height: 480, facingMode: 'user' },
             audio: false
           });
           videoEl.srcObject = this.stream;
@@ -1792,20 +1823,24 @@
           AppState.cameraActive = true;
           pipWrapper.classList.add('active');
           btn.classList.add('active-mode');
-          btnText.textContent = '关闭摄像头手势识别';
+          btnText.textContent = '关闭摄像头双手识别';
           dot.classList.add('camera-on');
-          mainStatus.textContent = '本地双手手势识别已开启';
-          subStatus.textContent = '挥手旋转 · 张开扩散星河 · 握拳聚合圣诞树';
-          showToast('摄像头手势识别已启动（全程本地处理，不上传画面）');
+          mainStatus.textContent = 'MediaPipe 双手关键点识别已就绪';
+          subStatus.textContent = '右手握拳聚合 · 右手张开星河 · 右手移动旋转 · 左手捏合放大照片';
+          tag.textContent = '模型加载中，请在镜头前举起双手...';
+          showToast('已恢复 21 关键点双手识别（本地实时处理）');
 
           this.loop();
         } catch (err) {
-          showToast(`无法开启摄像头：${err.message || '请检查浏览器权限或 HTTPS 环境'}`);
+          btnText.textContent = '开启摄像头双手识别';
+          showToast(`启动失败：${err.message || '请允许摄像头权限'}`);
         }
       }
 
       stop() {
         AppState.cameraActive = false;
+        this.prevRightPalm = null;
+        this.leftPinchActive = false;
         if (this.animId) {
           cancelAnimationFrame(this.animId);
           this.animId = null;
@@ -1828,103 +1863,174 @@
         else this.start();
       }
 
-      loop() {
+      async loop() {
         if (!AppState.cameraActive) return;
         const video = document.getElementById('gesture-video');
-        const overlay = document.getElementById('gesture-overlay-canvas');
-        const tag = document.getElementById('gesture-live-tag');
-
-        if (video.readyState >= 2) {
-          const w = this.processCanvas.width;
-          const h = this.processCanvas.height;
-          this.pCtx.drawImage(video, 0, 0, w, h);
-          const frame = this.pCtx.getImageData(0, 0, w, h).data;
-
-          let sumX = 0, sumY = 0, count = 0;
-          let minX = w, maxX = 0, minY = h, maxY = 0;
-
-          // 简单肤色像素检测（YCbCr / RGB 启发式）
-          for (let y = 0; y < h; y++) {
-            for (let x = 0; x < w; x++) {
-              const idx = (y * w + x) * 4;
-              const r = frame[idx];
-              const g = frame[idx + 1];
-              const b = frame[idx + 2];
-
-              const isSkin =
-                r > 85 && g > 38 && b > 20 &&
-                r > g && r > b &&
-                (Math.max(r, g, b) - Math.min(r, g, b)) > 15 &&
-                Math.abs(r - g) > 12;
-
-              if (isSkin) {
-                sumX += x;
-                sumY += y;
-                count++;
-                if (x < minX) minX = x;
-                if (x > maxX) maxX = x;
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
-              }
-            }
-          }
-
-          overlay.width = overlay.clientWidth || 280;
-          overlay.height = overlay.clientHeight || 132;
-          const oCtx = overlay.getContext('2d');
-          oCtx.clearRect(0, 0, overlay.width, overlay.height);
-
-          const now = performance.now();
-          if (count > 140) {
-            const cx = sumX / count;
-            const cy = sumY / count;
-            const boxW = Math.max(8, maxX - minX);
-            const boxH = Math.max(8, maxY - minY);
-            const areaRatio = count / (w * h);
-
-            // 绘制检测框
-            const scaleX = overlay.width / w;
-            const scaleY = overlay.height / h;
-            oCtx.strokeStyle = '#4ade80';
-            oCtx.lineWidth = 2;
-            oCtx.strokeRect(minX * scaleX, minY * scaleY, boxW * scaleX, boxH * scaleY);
-
-            // 手部水平/垂直移动驱动视角旋转
-            if (this.prevCenter) {
-              const vx = cx - this.prevCenter.x;
-              const vy = cy - this.prevCenter.y;
-              if (Math.abs(vx) > 0.65) {
-                AppState.targetRotY -= vx * 0.045;
-              }
-              if (Math.abs(vy) > 0.65) {
-                AppState.targetRotX = Math.max(-0.6, Math.min(0.6, AppState.targetRotX + vy * 0.025));
-              }
-            }
-            this.prevCenter = { x: cx, y: cy };
-
-            // 根据手部占画面比例判断“张开（扩散星河）”或“握拳（聚合圣诞树）”
-            if (now - this.lastActionTime > 1500) {
-              if (areaRatio > 0.24 && AppState.mode !== 'nebula') {
-                setSceneMode('nebula');
-                this.lastActionTime = now;
-              } else if (areaRatio < 0.11 && AppState.mode !== 'tree') {
-                setSceneMode('tree');
-                this.lastActionTime = now;
-              }
-            }
-
-            tag.textContent = areaRatio > 0.24
-              ? '检测到手掌张开 · 扩散星河'
-              : areaRatio < 0.11
-                ? '检测到握拳/收拢 · 聚合圣诞树'
-                : '检测到手部移动 · 旋转视角中';
-          } else {
-            this.prevCenter = null;
-            tag.textContent = '请在镜头前展示手势...';
+        if (video.readyState >= 2 && this.hands && !this.isProcessing) {
+          this.isProcessing = true;
+          try {
+            await this.hands.send({ image: video });
+          } catch (_) {
+            // 忽略单帧中断
+          } finally {
+            this.isProcessing = false;
           }
         }
-
         this.animId = requestAnimationFrame(() => this.loop());
+      }
+
+      // 计算两点 2D 欧氏距离
+      dist2D(a, b) {
+        return Math.hypot(a.x - b.x, a.y - b.y);
+      }
+
+      // 判断除拇指外四指伸直数量（指尖到腕部距离明显大于指根关节到腕部距离）
+      countExtendedFingers(lm) {
+        const wrist = lm[0];
+        const pairs = [
+          [8, 6],   // 食指
+          [12, 10], // 中指
+          [16, 14], // 无名指
+          [20, 18]  // 小指
+        ];
+        let extended = 0;
+        for (const [tipIdx, pipIdx] of pairs) {
+          const dTip = this.dist2D(lm[tipIdx], wrist);
+          const dPip = this.dist2D(lm[pipIdx], wrist);
+          if (dTip > dPip * 1.15) extended++;
+        }
+        return extended;
+      }
+
+      // 绘制手部 21 关键点与骨骼连线
+      drawHandSkeleton(ctx, lm, w, h, color) {
+        const connections = [
+          [0, 1], [1, 2], [2, 3], [3, 4],
+          [0, 5], [5, 6], [6, 7], [7, 8],
+          [5, 9], [9, 10], [10, 11], [11, 12],
+          [9, 13], [13, 14], [14, 15], [15, 16],
+          [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]
+        ];
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        for (const [i, j] of connections) {
+          ctx.beginPath();
+          ctx.moveTo(lm[i].x * w, lm[i].y * h);
+          ctx.lineTo(lm[j].x * w, lm[j].y * h);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#fff5d6';
+        for (const pt of lm) {
+          ctx.beginPath();
+          ctx.arc(pt.x * w, pt.y * h, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      onHandResults(results) {
+        const overlay = document.getElementById('gesture-overlay-canvas');
+        const tag = document.getElementById('gesture-live-tag');
+        overlay.width = overlay.clientWidth || 280;
+        overlay.height = overlay.clientHeight || 132;
+        const ctx = overlay.getContext('2d');
+        ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+        const landmarksList = results.multiHandLandmarks || [];
+        const handednessList = results.multiHandedness || [];
+
+        if (landmarksList.length === 0) {
+          this.prevRightPalm = null;
+          if (this.leftPinchActive) {
+            this.leftPinchActive = false;
+            returnFocusedMemory();
+          }
+          tag.textContent = '请在镜头前展示双手...';
+          return;
+        }
+
+        const statusParts = [];
+        let seenRight = false;
+        let seenLeft = false;
+        const now = performance.now();
+
+        landmarksList.forEach((lm, idx) => {
+          // 注意：前置摄像头画面做了水平镜像（scaleX(-1)），
+          // 用户现实中的“右手”在原始未翻转图像中通常被 MediaPipe 标为 'Left'
+          const rawLabel = handednessList[idx]?.label || 'Right';
+          const isUserRightHand = rawLabel === 'Left';
+
+          this.drawHandSkeleton(
+            ctx,
+            lm,
+            overlay.width,
+            overlay.height,
+            isUserRightHand ? '#4ade80' : '#facc15'
+          );
+
+          const palmSize = Math.max(0.05, this.dist2D(lm[0], lm[9]));
+          const extendedCount = this.countExtendedFingers(lm);
+
+          if (isUserRightHand) {
+            seenRight = true;
+            // 1. 右手移动控制视角旋转（镜像坐标下 dx 取反以符合直觉）
+            const palmCenter = lm[9];
+            if (this.prevRightPalm) {
+              const dx = palmCenter.x - this.prevRightPalm.x;
+              const dy = palmCenter.y - this.prevRightPalm.y;
+              if (Math.abs(dx) > 0.004) {
+                AppState.targetRotY -= dx * 4.2;
+              }
+              if (Math.abs(dy) > 0.004) {
+                AppState.targetRotX = Math.max(-0.65, Math.min(0.65, AppState.targetRotX + dy * 2.4));
+              }
+            }
+            this.prevRightPalm = { x: palmCenter.x, y: palmCenter.y };
+
+            // 2. 右手握拳（0~1根手指伸直）-> 聚合圣诞树；张开（4根全伸直）-> 扩散星河
+            if (extendedCount >= 4) {
+              statusParts.push('右手张开：扩散星河');
+              if (AppState.mode !== 'nebula' && now - this.lastTreeModeSwitch > 900) {
+                setSceneMode('nebula');
+                this.lastTreeModeSwitch = now;
+              }
+            } else if (extendedCount <= 1) {
+              statusParts.push('右手握拳：聚合圣诞树');
+              if (AppState.mode !== 'tree' && now - this.lastTreeModeSwitch > 900) {
+                setSceneMode('tree');
+                this.lastTreeModeSwitch = now;
+              }
+            } else {
+              statusParts.push('右手：控制三维视角');
+            }
+          } else {
+            seenLeft = true;
+            // 3. 左手捏合（拇指指尖 lm[4] 与食指指尖 lm[8] 相对掌心尺寸足够近）
+            const pinchDist = this.dist2D(lm[4], lm[8]);
+            const isPinching = pinchDist < palmSize * 0.42;
+
+            if (isPinching) {
+              statusParts.push('左手捏合：放大回忆');
+              if (!this.leftPinchActive) {
+                this.leftPinchActive = true;
+                pickRandomMemory();
+              }
+            } else {
+              statusParts.push('左手松开：照片归位');
+              if (this.leftPinchActive) {
+                this.leftPinchActive = false;
+                returnFocusedMemory();
+              }
+            }
+          }
+        });
+
+        if (!seenRight) this.prevRightPalm = null;
+        if (!seenLeft && this.leftPinchActive) {
+          this.leftPinchActive = false;
+          returnFocusedMemory();
+        }
+
+        tag.textContent = statusParts.join(' ｜ ');
       }
     }
 
